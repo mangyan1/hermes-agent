@@ -12,14 +12,10 @@ import subprocess
 from tests.fixtures.storage_read import session_row
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from tui_gateway import server
+from tests.fixtures.immediate_thread import immediate_thread
 
 
-class _ImmediateThread:
-    def __init__(self, *, target, **_kwargs):
-        self._target = target
-
-    def start(self):
-        self._target()
+# A threading.Thread that runs inline: tests/fixtures/immediate_thread.py
 
 
 def _master_repo(path):
@@ -37,7 +33,7 @@ def _desktop_session(monkeypatch, tmp_path, cwd):
     })
     sid = resp["result"]["session_id"]
     # Patched only after create: session.create starts real Timers (Thread subclasses).
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    immediate_thread(monkeypatch, server)
     return db, sid, server._sessions[sid], resp["result"]["stored_session_id"]
 
 

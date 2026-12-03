@@ -18,6 +18,7 @@ from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.fixtures.immediate_thread import immediate_thread
 
 
 # ===========================================================================
@@ -155,14 +156,10 @@ class TestPendingTitleValueError:
             server, "_sync_session_key_after_compress", lambda *a, **kw: None
         )
 
-        class _ImmediateThread:
-            def __init__(self, target=None, daemon=None, **kw):
-                self._target = target
-            def start(self):
-                self._target()
+        # A threading.Thread that runs inline: tests/fixtures/immediate_thread.py
 
         server._sessions["sid"] = session
-        monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+        immediate_thread(monkeypatch, server)
 
         try:
             server.handle_request({

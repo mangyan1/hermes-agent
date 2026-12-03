@@ -158,14 +158,7 @@ class TestContinuousLoopStopPhraseSignal:
 
 
 
-class _ImmediateThread:
-    """Thread stand-in that runs the target synchronously on start()."""
-
-    def __init__(self, target):
-        self._target = target
-
-    def start(self):
-        self._target()
+# A threading.Thread that runs inline: tests/fixtures/immediate_thread.py
 
 
 class TestStopPhraseSurvivesHallucinationFilter:

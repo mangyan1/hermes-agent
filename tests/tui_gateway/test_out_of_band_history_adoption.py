@@ -15,6 +15,7 @@ from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_read import conversation
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tui_gateway import server
+from tests.fixtures.immediate_thread import immediate_thread
 
 
 def _bind_db(monkeypatch, db):
@@ -106,14 +107,9 @@ def _gateway_appends(db, turns: int = 10) -> None:
 
 
 def _immediate_thread(monkeypatch) -> None:
-    class _ImmediateThread:
-        def __init__(self, target=None, daemon=None, **_kwargs):
-            self._target = target
+    # A threading.Thread that runs inline: tests/fixtures/immediate_thread.py
 
-        def start(self):
-            self._target()
-
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    immediate_thread(monkeypatch, server)
 
 
 def _desktop_prompt(db, session, monkeypatch, text: str = "continue on desktop") -> list:

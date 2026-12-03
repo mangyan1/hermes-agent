@@ -18,6 +18,7 @@ from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation, transcript_rows
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tui_gateway import server
+from tests.fixtures.immediate_thread import immediate_thread
 
 
 def _composite_carrier() -> dict:
@@ -480,15 +481,10 @@ def test_prompt_row_id_rewind_preserves_scaffold_before_regeneration(
                 ],
             }
 
-    class _ImmediateThread:
-        def __init__(self, target=None, daemon=None, args=(), kwargs=None, name=None):
-            self._target = lambda: target(*args, **(kwargs or {}))
-
-        def start(self):
-            self._target()
+    # A threading.Thread that runs inline: tests/fixtures/immediate_thread.py
 
     session["agent"] = _Agent()
-    monkeypatch.setattr(server.threading, "Thread", _ImmediateThread)
+    immediate_thread(monkeypatch, server)
     monkeypatch.setattr(server, "_get_usage", lambda _agent: {})
     monkeypatch.setattr(server, "render_message", lambda *_args: "")
     monkeypatch.setattr(server, "_emit", lambda *_args: None)

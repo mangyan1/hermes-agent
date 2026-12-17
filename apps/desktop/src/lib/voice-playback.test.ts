@@ -15,6 +15,7 @@ import {
   isVoicePlaybackSounding,
   isVoiceReplyAudible,
   playSpeechText,
+  resetPinnedAudioEngine,
   silenceVoicePlayback,
   startSpeechStream,
   stopVoicePlayback
@@ -118,11 +119,14 @@ class FakeAudioContext {
     duration: length / rate,
     getChannelData: () => new Float32Array(length)
   }))
-  createGain = vi.fn(() => ({ connect: vi.fn(), gain: { value: 1 } }))
+  createGain = vi.fn(() => ({ connect: vi.fn(), context: this, gain: { value: 1 } }))
   createBufferSource = vi.fn(() => ({
     buffer: null as unknown,
     connect: vi.fn(),
-    start: vi.fn()
+    start: vi.fn(),
+    // A barge-in stops the sources a reply scheduled now that the context is not
+    // closed to cut the sound; `stopped()` below reads these calls.
+    stop: vi.fn()
   }))
 
   constructor() {
@@ -164,12 +168,28 @@ async function liveSession() {
   return session
 }
 
+/** A scheduled source a barge-in has stopped: audio that can no longer resurface. */
+function stopped(result: { value: unknown }): boolean {
+  const source = result.value as { stop?: { mock: { calls: unknown[] } } }
+
+  return (source.stop?.mock.calls.length ?? 0) > 0
+}
+
+/** What one streaming reply scheduled. `results[0]` is the warm-up keeper source
+ *  of the pinned context — it outlives every reply and is nobody to stop. */
+function scheduledAudioOfReply(instance: FakeAudioContext | undefined) {
+  return (instance?.createBufferSource.mock.results ?? []).slice(1)
+}
+
 describe('voice-playback teardown (#91991)', () => {
   beforeEach(() => {
     vi.useFakeTimers()
     FakeSocket.instances = []
     FakeAudioContext.instances = []
     FakeAudio.instances = []
+    // Replies ride the pinned output context now, so a case must start cold: the
+    // pin from the previous file-level case is module state, not test state.
+    resetPinnedAudioEngine()
     gateway.setNextUrl('ws://gateway.test/api/ws')
     vi.stubGlobal('WebSocket', FakeSocket)
     vi.stubGlobal('AudioContext', FakeAudioContext)
@@ -209,7 +229,7 @@ describe('voice-playback teardown (#91991)', () => {
     stopVoicePlayback()
   })
 
-  it('a barge-in closes the socket and audio context of a live streaming session and settles it', async () => {
+  it('a barge-in closes the socket, stops the reply and settles it', async () => {
     const session = await liveSession()
     const ws = FakeSocket.instances[0]
 
@@ -222,7 +242,11 @@ describe('voice-playback teardown (#91991)', () => {
     stopVoicePlayback()
 
     expect(ws.close).toHaveBeenCalled()
-    expect(FakeAudioContext.instances[0]?.closed).toBe(true)
+    // The output context is pinned for the app's lifetime now: closing it per
+    // reply is what made the NEXT reply pop. A barge-in cuts sound by stopping
+    // what this reply scheduled, and the pinned stream stays open.
+    expect(scheduledAudioOfReply(FakeAudioContext.instances[0]).every(stopped)).toBe(true)
+    expect(FakeAudioContext.instances[0]?.closed).toBe(false)
     expect($voicePlayback.get().status).toBe('idle')
     await expect(session.done).resolves.toBe('done')
 
@@ -282,7 +306,9 @@ describe('voice-playback teardown (#91991)', () => {
     ws.serverOpen()
     ws.serverFrame({ type: 'start', sample_rate: 24_000 })
     ws.serverPcm(64)
-    const output = FakeAudioContext.instances[0].createGain.mock.results[0]?.value as { gain: { value: number } }
+    // results[0] is the pinned context's warm-up sink (gain held at 0); this
+    // reply's speech output is the next gain that context made.
+    const output = FakeAudioContext.instances[0].createGain.mock.results[1]?.value as { gain: { value: number } }
 
     silenceVoicePlayback(true)
 
@@ -340,16 +366,22 @@ describe('voice-playback teardown (#91991)', () => {
     secondWs.serverPcm(64)
     second.append('turn two')
 
-    // Starting B drained A: both its socket and its AudioContext are gone.
+    // Starting B drained A: its socket closed and its scheduled audio stopped.
+    // Both replies ride the one pinned output context now — the drain is the
+    // sources, not the context, and #91991 is exactly that nothing is left to sound.
     await expect(first.done).resolves.toBe('done')
     expect(firstWs.close).toHaveBeenCalled()
-    expect(FakeAudioContext.instances[0]?.closed).toBe(true)
+    expect(FakeAudioContext.instances).toHaveLength(1)
+
+    const drained = scheduledAudioOfReply(FakeAudioContext.instances[0])
 
     stopVoicePlayback()
 
     await expect(second.done).resolves.toBe('done')
     expect(secondWs.close).toHaveBeenCalled()
-    expect(FakeAudioContext.instances[1]?.closed).toBe(true)
+    expect(drained.length).toBeGreaterThan(0)
+    expect(drained.every(stopped)).toBe(true)
+    expect(FakeAudioContext.instances[0]?.closed).toBe(false)
     expect($voicePlayback.get().status).toBe('idle')
   })
 

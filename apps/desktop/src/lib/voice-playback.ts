@@ -130,6 +130,13 @@ export function ensureAudioEngineWarm(): AudioContext | null {
   return warmCtx
 }
 
+/** Exported for tests: drop the pinned output so a case starts from a cold
+ *  device. Nothing else closes it — outliving every reply is the whole point. */
+export function resetPinnedAudioEngine() {
+  void warmCtx?.close().catch(() => undefined)
+  warmCtx = null
+}
+
 // Warm the device at renderer start so even the session's first reply skips
 // the wake-up pop. Surfaces without Web Audio (and tests that never stub the
 // global) fall through the constructor guard.
@@ -254,12 +261,48 @@ function speechOutput(context: AudioContext): AudioNode {
   return output
 }
 
+/** A talk-over mute arrives while the reply's samples are already scheduled, and
+ *  the hold lifts mid-sentence. Assigning the gain jumps a full scale in one
+ *  sample — the click heard as the voice goes quiet, and again a beat later as it
+ *  comes back, i.e. right before the words resume. 5ms has no audible edge and
+ *  still feels instant. */
+const MUTE_RAMP_S = 0.005
+
+/** Move an output's gain to `target` without a discontinuity. Test doubles whose
+ *  gain is a bare `value` take the instant path; a real AudioParam is scheduled. */
+function rampOutput(output: GainNode, target: number) {
+  const { gain } = output
+
+  if (typeof gain.cancelAndHoldAtTime === 'function') {
+    const now = output.context.currentTime
+
+    // Holds the value the automation is at right now. cancelScheduledValues alone
+    // would rewind it to the start of an in-flight ramp — the very step to avoid.
+    gain.cancelAndHoldAtTime(now)
+    gain.linearRampToValueAtTime(target, now + MUTE_RAMP_S)
+
+    return
+  }
+
+  if (typeof gain.cancelScheduledValues === 'function' && typeof gain.setValueAtTime === 'function') {
+    const now = output.context.currentTime
+
+    gain.cancelScheduledValues(now)
+    gain.setValueAtTime(gain.value, now)
+    gain.linearRampToValueAtTime(target, now + MUTE_RAMP_S)
+
+    return
+  }
+
+  gain.value = target
+}
+
 /** Mute (or unmute) every live reply without stopping it: the user may be talking over it. */
 export function silenceVoicePlayback(next: boolean) {
   silenced = next
 
   for (const output of outputs.values()) {
-    output.gain.value = next ? 0 : 1
+    rampOutput(output, next ? 0 : 1)
   }
 
   if (currentAudio) {
@@ -457,6 +500,10 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
   ws.binaryType = 'arraybuffer'
 
   let context: AudioContext | null = null
+  // What this reply scheduled: a barge-in stops these, because the output context
+  // is shared across replies now and cannot be closed to cut the sound.
+  const scheduled = new Set<AudioBufferSourceNode>()
+  let ownsContext = false
   let streamRate = 24_000
   let nextStartAt = 0
   let carry: null | Uint8Array = null
@@ -490,8 +537,30 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
       }
 
       if (context) {
-        soundingUntil.delete(context)
-        void context.close().catch(() => undefined)
+        // Only drop the "sounding" mark if it is still this reply's: a reply that
+        // started while this one was live shares the output context now (#91991).
+        if ((soundingUntil.get(context) ?? 0) <= nextStartAt) {
+          soundingUntil.delete(context)
+        }
+
+        // Cutting the sound used to mean closing the context. The context outlives
+        // the reply on purpose — its open device stream is what keeps the next
+        // reply from popping — so stop every source this session scheduled
+        // instead. That includes chunks scheduled to start later, whose audio is
+        // what used to resurface on a following turn.
+        for (const source of scheduled) {
+          try {
+            source.stop()
+          } catch {
+            // already ended
+          }
+        }
+
+        scheduled.clear()
+
+        if (ownsContext) {
+          void context.close().catch(() => undefined)
+        }
       }
 
       context = null
@@ -527,7 +596,9 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
   }
 
   const schedule = (data: ArrayBuffer) => {
-    if (!context) {
+    // A settled session no longer owns anything to play into: the shared context
+    // is still open, so `context` alone cannot say the reply is over.
+    if (!context || settled) {
       return
     }
 
@@ -563,6 +634,11 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
     const source = context.createBufferSource()
     source.buffer = buffer
     source.connect(speechOutput(context))
+    scheduled.add(source)
+
+    source.onended = () => {
+      scheduled.delete(source)
+    }
 
     const startAt = Math.max(context.currentTime + 0.05, nextStartAt)
     source.start(startAt)
@@ -597,7 +673,17 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
 
     if (frame.type === 'start') {
       streamRate = frame.sample_rate || 24_000
-      context = new AudioContext()
+
+      // Speech rides the pinned output stream — the one `ensureAudioEngineWarm`
+      // holds open — instead of opening its own. A fresh AudioContext means a
+      // fresh device stream, and opening that stream is the pop heard right
+      // before the first sample: the click this file's warm-up exists to prevent,
+      // which a per-reply context kept re-arming. A reply owns a context (and
+      // releases it) only when there was no engine to pin.
+      const pinned = ensureAudioEngineWarm()
+
+      ownsContext = pinned === null
+      context = pinned ?? new AudioContext()
 
       // Autoplay policy can hand back a suspended context when playback wasn't
       // started by a user gesture (e.g. a wake-word-started voice turn). Resume
@@ -607,10 +693,6 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
       if (context.state === 'suspended') {
         void context.resume().catch(() => undefined)
       }
-
-      // Re-warm (or revive, if an autoplay block parked it at import) the
-      // pinned stream so later replies keep starting mid-stream.
-      ensureAudioEngineWarm()
 
       nextStartAt = 0
     } else if (frame.type === 'end') {

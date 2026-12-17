@@ -1,8 +1,13 @@
-// One lazily-created AudioContext for the app's synthesized UI cues (wake
-// chime, turn-completion sound, thinking blips). Browsers cap how many
-// contexts a page may open, and these cues are short oscillator bursts that
-// need no isolation from each other, so they share one instead of each holding
-// its own. Nothing closes it — it lives for the window.
+// One AudioContext for the app's synthesized UI cues (wake chime,
+// turn-completion sound, thinking blips). Browsers cap how many contexts a
+// page may open, and these cues are short oscillator bursts that need no
+// isolation from each other, so they share one instead of each holding its
+// own. That one is the pinned warm engine when it exists: a cue that created
+// its own context paid the output-device wake pop at its first sound — a
+// click heard right before the reply's speech. Nothing closes it — it lives
+// for the window.
+
+import { ensureAudioEngineWarm } from './pinned-audio-engine'
 
 let ctx: AudioContext | null = null
 
@@ -13,6 +18,12 @@ export function getAudioContext(): AudioContext | null {
   }
 
   try {
+    const pinned = ensureAudioEngineWarm()
+
+    if (pinned) {
+      return pinned
+    }
+
     if (!ctx) {
       const Ctor =
         window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext

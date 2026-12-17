@@ -565,7 +565,7 @@ describe('synthesizeSpeechClientDirect', () => {
       })()
 
       await vi.advanceTimersByTimeAsync(0)
-      push(new Uint8Array([0, 0]))
+      push(new Uint8Array([0, 0, 0, 0]))
       await vi.advanceTimersByTimeAsync(90_000)
       push(new Uint8Array([1, 1]))
       end()
@@ -585,6 +585,102 @@ describe('synthesizeSpeechClientDirect', () => {
     )
 
     await expect(synthesizeSpeechClientDirect(openaiTts, 'Hi.')).rejects.toThrow(/openai TTS error.*429/)
+  })
+
+  // The audiocpp/Kokoro server answers response_format=pcm with a WAV container anyway.
+  // Played as the raw PCM it claims to be, the header is ~22 samples of full-scale garbage:
+  // a loud click before the first sample of every reply.
+  function wavBytes(payloadLength: number) {
+    const wav = new Uint8Array(44 + payloadLength)
+    const ascii = (at: number, text: string) => {
+      for (let i = 0; i < text.length; i += 1) {
+        wav[at + i] = text.charCodeAt(i)
+      }
+    }
+
+    ascii(0, 'RIFF')
+    wav[4] = 36 + payloadLength // file size - 8
+    ascii(8, 'WAVE')
+    ascii(12, 'fmt ')
+    wav[16] = 16 // fmt chunk size
+    wav[22] = 1 // PCM
+    wav[24] = 1 // mono
+    ascii(36, 'data')
+    wav[40] = payloadLength & 0xff
+    wav[41] = (payloadLength >> 8) & 0xff
+
+    for (let i = 44; i < wav.length; i += 1) {
+      wav[i] = 7
+    }
+
+    return wav
+  }
+
+  it('strips a WAV container from a stream that claimed raw PCM', async () => {
+    const wav = wavBytes(64)
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(wav, { status: 200 })))
+
+    const chunks: Uint8Array[] = []
+
+    for await (const chunk of streamSpeechClientDirect(openaiTts, 'Hi.')) {
+      chunks.push(chunk)
+    }
+
+    expect(chunks).toHaveLength(1)
+    expect(Array.from(chunks[0])).toEqual(Array.from(wav.subarray(44)))
+  })
+
+  it('finds the payload when the WAV header arrives split across chunks', async () => {
+    const wav = wavBytes(64)
+    let push!: (chunk: Uint8Array) => void
+    let end!: () => void
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        push = chunk => controller.enqueue(chunk)
+        end = () => controller.close()
+      }
+    })
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(body, { status: 200 })))
+
+    const chunks: Uint8Array[] = []
+    const drained = (async () => {
+      for await (const chunk of streamSpeechClientDirect(openaiTts, 'Hi.')) {
+        chunks.push(chunk)
+      }
+    })()
+
+    push(wav.subarray(0, 20)) // RIFF + part of the fmt chunk
+    push(wav.subarray(20, 44)) // rest of the header incl. `data`
+    push(wav.subarray(44)) // the payload
+    end()
+    await drained
+
+    const yielded = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.length, 0))
+    let offset = 0
+
+    for (const chunk of chunks) {
+      yielded.set(chunk, offset)
+      offset += chunk.length
+    }
+
+    expect(Array.from(yielded)).toEqual(Array.from(wav.subarray(44)))
+  })
+
+  it('passes a genuine raw PCM stream through untouched', async () => {
+    const pcm = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(pcm, { status: 200 })))
+
+    const chunks: Uint8Array[] = []
+
+    for await (const chunk of streamSpeechClientDirect(openaiTts, 'Hi.')) {
+      chunks.push(chunk)
+    }
+
+    expect(chunks).toHaveLength(1)
+    expect(Array.from(chunks[0])).toEqual(Array.from(pcm))
   })
 })
 

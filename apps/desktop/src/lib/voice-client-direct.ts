@@ -590,6 +590,50 @@ export async function synthesizeSpeechClientDirect(
   return (await ttsFetch(tts, text, 'mp3', signal)).arrayBuffer()
 }
 
+// Some OpenAI-compatible servers answer `response_format: "pcm"` with a WAV container anyway
+// (the audiocpp/Kokoro server does). Played as the raw PCM it claims to be, a WAV's 44-byte
+// header becomes ~22 samples of near-full-scale garbage — a loud click before the first sample
+// of EVERY reply. Detect the container in the stream's opening bytes and hand back only the
+// `data` payload; anything else passes through untouched.
+
+const RIFF = [0x52, 0x49, 0x46, 0x46] as const
+const WAVE = [0x57, 0x41, 0x56, 0x45] as const
+// A header this long is not a header — stop scanning and pass the bytes through as PCM.
+const WAV_HEADER_SCAN_LIMIT = 64 * 1024
+
+/** Where the `data` payload starts in a RIFF/WAVE container, null when it is not one,
+ *  undefined when the bytes so far are too short to tell. */
+function wavDataPayloadAt(bytes: Uint8Array): null | number | undefined {
+  if (bytes.length < RIFF.length) {
+    return undefined
+  }
+
+  if (!RIFF.every((byte, index) => bytes[index] === byte)) {
+    return null
+  }
+
+  if (bytes.length < 12 || !WAVE.every((byte, index) => bytes[8 + index] === byte)) {
+    return bytes.length < 12 ? undefined : null
+  }
+
+  let pos = 12
+
+  while (pos + 8 <= bytes.length) {
+    const isData =
+      bytes[pos] === 0x64 && bytes[pos + 1] === 0x61 && bytes[pos + 2] === 0x74 && bytes[pos + 3] === 0x61
+    const size = (bytes[pos + 4] | (bytes[pos + 5] << 8) | (bytes[pos + 6] << 16) | (bytes[pos + 7] << 24)) >>> 0
+
+    // A streamed container may declare an unknown size (0xFFFFFFFF): `data` still starts here.
+    if (isData) {
+      return pos + 8
+    }
+
+    pos += 8 + size + (size % 2)
+  }
+
+  return pos + 8 <= WAV_HEADER_SCAN_LIMIT ? undefined : null
+}
+
 /** Synthesize one segment as a PCM byte stream; chunks arrive as the provider produces them, so
  *  playback can start on the first one. `onRate` hears the stream's rate before the first chunk. */
 export async function* streamSpeechClientDirect(
@@ -602,26 +646,72 @@ export async function* streamSpeechClientDirect(
   onRate?.(directPcmSampleRate(tts, response.headers))
 
   if (!response.body) {
-    yield new Uint8Array(await response.arrayBuffer())
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    const payloadAt = wavDataPayloadAt(bytes)
+
+    if (payloadAt) {
+      yield bytes.subarray(payloadAt)
+    } else {
+      yield bytes
+    }
 
     return
   }
 
   const reader = response.body.getReader()
+  // Opening bytes held while the container (or its absence) is decided.
+  let opening: Uint8Array | null = null
+  let resolved = false
 
   try {
     for (;;) {
       const { done, value } = await reader.read()
 
       if (done) {
+        // The stream ended inside what looks like a header: pass what there is along.
+        if (opening?.length) {
+          yield opening
+        }
+
         return
       }
 
-      if (value?.length) {
+      if (!value?.length) {
+        continue
+      }
+
+      if (resolved) {
         yield value
+
+        continue
+      }
+
+      opening = opening === null ? value : concatBytes(opening, value)
+      const payloadAt = wavDataPayloadAt(opening)
+
+      if (payloadAt === undefined && opening.length < WAV_HEADER_SCAN_LIMIT) {
+        continue
+      }
+
+      const payload = payloadAt ? opening.subarray(payloadAt) : opening
+
+      resolved = true
+      opening = null
+
+      if (payload.length) {
+        yield payload
       }
     }
   } finally {
     reader.releaseLock()
   }
+}
+
+function concatBytes(first: Uint8Array, second: Uint8Array): Uint8Array {
+  const joined = new Uint8Array(first.length + second.length)
+
+  joined.set(first)
+  joined.set(second, first.length)
+
+  return joined
 }

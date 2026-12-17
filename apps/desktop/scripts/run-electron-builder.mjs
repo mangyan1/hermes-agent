@@ -151,14 +151,18 @@ export function runElectronBuilder(args, { spawn = spawnSync } = {}) {
   const require = createRequire(path.join(builder, 'package.json'))
   const bin = require(path.join(builder, 'package.json')).bin['electron-builder']
   // --import reads a bare Windows path's drive letter as a URL scheme.
-  const preloads = ['--import', pathToFileURL(path.join(import.meta.dirname, 'patch-electron-builder-copy.mjs')).href]
+  const preloads = ['--import', pathToFileURL(path.join(import.meta.dirname, 'guard-electron-builder-output.mjs')).href,
+    '--import', pathToFileURL(path.join(import.meta.dirname, 'patch-electron-builder-copy.mjs')).href]
   if (process.platform === 'darwin') {
     preloads.push('--import', path.join(import.meta.dirname, 'patch-electron-builder-mac-binary.mjs'))
     preloads.push('--require', path.join(import.meta.dirname, 'dmgbuild-diagnostics.cjs'))
   }
   /** @type {NodeJS.ProcessEnv} */
   const env = { ...process.env, NODE_OPTIONS: builderNodeOptions(), HERMES_PREPARED_PACKAGING: manifest,
-    HERMES_PREPARED_NATIVE_DEPS: nativeDeps, HERMES_PREPARED_TARGET: inputs.target }
+    HERMES_PREPARED_NATIVE_DEPS: nativeDeps, HERMES_PREPARED_TARGET: inputs.target,
+    // Tells the injected output guard it is the pack about to clean a directory, and not a test
+    // that imported the module to read its predicate.
+    HERMES_BUILDER_OUTPUT_GUARD: '1' }
   if (inputs.dmgbuild) env.CUSTOM_DMGBUILD_PATH = inputs.dmgbuild
   if (inputs.windows?.dotnetRoot) env.DOTNET_ROOT = inputs.windows.dotnetRoot
   const result = spawn(process.execPath, [...preloads, path.join(builder, bin), ...args,

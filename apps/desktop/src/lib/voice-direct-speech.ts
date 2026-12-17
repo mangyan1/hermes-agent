@@ -1,3 +1,4 @@
+import { ensureAudioEngineWarm } from './pinned-audio-engine'
 import { cutSpeechChunks, sanitizeTextForSpeech } from './speech-text'
 import { markSpeechAudible } from './voice-audible-speech'
 import {
@@ -82,8 +83,12 @@ export function openClientDirectSpeechSession(tts: DirectTtsConfig, host: Direct
   const jobs: SpeechJob[] = []
   const timers = new Set<number>()
   const audibleEnds = new Set<() => void>()
+  // What this reply scheduled: a barge-in stops these, because the output context
+  // is usually the shared pinned engine, which cannot be closed to cut the sound.
+  const scheduled = new Set<AudioBufferSourceNode>()
   let streamPcm = directTtsStreamsPcm(tts)
   let context: AudioContext | null = null
+  let ownsContext = false
   let buffer = ''
   let chunksCut = 0
   let played = 0
@@ -106,7 +111,16 @@ export function openClientDirectSpeechSession(tts: DirectTtsConfig, host: Direct
 
   const audio = (): AudioContext => {
     if (!context) {
-      context = new AudioContext()
+      // Speech rides the pinned warm engine — the one `ensureAudioEngineWarm`
+      // holds open — instead of opening its own. A fresh AudioContext means a
+      // fresh output-device stream, and opening that stream is the pop heard
+      // right before the first sample: the click this reply used to pay on
+      // every utterance. A reply owns a context (and closes it on settle) only
+      // when there was no engine to pin.
+      const pinned = ensureAudioEngineWarm()
+
+      ownsContext = pinned === null
+      context = pinned ?? new AudioContext()
 
       // A wake-word-started turn has no user gesture: resume a suspended context.
       if (context.state === 'suspended') {
@@ -146,7 +160,26 @@ export function openClientDirectSpeechSession(tts: DirectTtsConfig, host: Direct
       timers.clear()
       audibleEnds.forEach(end => end())
       audibleEnds.clear()
-      void context?.close().catch(() => undefined)
+
+      // Cutting the sound used to mean closing the context. The context usually
+      // outlives the reply on purpose — its open device stream is what keeps the
+      // next reply from popping — so stop every source this session scheduled
+      // instead. That includes chunks scheduled to start later, whose audio is
+      // what used to resurface on a following turn.
+      for (const source of scheduled) {
+        try {
+          source.stop()
+        } catch {
+          // already ended
+        }
+
+        scheduled.delete(source)
+      }
+
+      if (ownsContext) {
+        void context?.close().catch(() => undefined)
+      }
+
       context = null
       notify()
       resolve(value)
@@ -225,6 +258,10 @@ export function openClientDirectSpeechSession(tts: DirectTtsConfig, host: Direct
     const source = ctx.createBufferSource()
     source.buffer = buffer
     source.connect(host.output(ctx))
+    scheduled.add(source)
+    source.onended = () => {
+      scheduled.delete(source)
+    }
     const startAt = Math.max(ctx.currentTime + 0.05, nextStartAt)
     source.start(startAt)
     nextStartAt = startAt + buffer.duration
